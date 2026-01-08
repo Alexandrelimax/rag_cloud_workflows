@@ -1,0 +1,133 @@
+main:
+  params: [input]
+  steps:
+    - init:
+        assign:
+          - run_id: ${input.run_id}
+          - doc_id: ${input.doc_id}
+          - gcs_uri: ${input.gcs_uri}
+          - correlation_id: ${default(input.correlation_id, sys.uuid())}
+
+          - fn_auth:
+              oidc: {}
+
+          - cfg:
+              project_id: "meu-projeto"
+              services:
+                chunker_url: "https://SUA_CHUNKER_FUNCTION_URL"
+                embedder_url: "https://SUA_EMBEDDER_FUNCTION_URL"
+              vector_store:
+                project_id: "meu-projeto"
+                dataset: "rag"
+                table: "rag_chunks"
+                location: "us-central1"
+              errors_bq:
+                insert_all_url: "https://bigquery.googleapis.com/bigquery/v2/projects/meu-projeto/datasets/rag/tables/ingestion_errors/insertAll"
+
+          - artifact_base: ${"gs://bucket/_artifacts/rag/" + run_id + "/" + doc_id}
+
+          - failed_step: null
+          - error: null
+
+    - Document AI Step:
+        try:
+          steps:
+            - call_chunker:
+                call: http.post
+                args:
+                  url: ${cfg.services.chunker_url}
+                  auth: ${fn_auth}
+                  headers:
+                    Content-Type: "application/json"
+                    X-Correlation-Id: ${correlation_id}
+                  body:
+                    project_id: ${cfg.project_id}
+                    location: "us"
+                    processor_id: "PROCESSOR_ID"
+                    processor_version: "PROCESSOR_VERSION"
+                    run_id: ${run_id}
+                    doc_id: ${doc_id}
+                    gcs_uri: ${gcs_uri}
+                    artifact_base: ${artifact_base}
+                result: chunker_resp
+        except:
+          as: e
+          steps:
+            - chunker_error:
+                assign:
+                  - failed_step: "chunker"
+                  - error: ${e}
+                next: handle_error
+
+    - Embedding Step:
+        try:
+          steps:
+            - call_embedder:
+                call: http.post
+                args:
+                  url: ${cfg.services.embedder_url}
+                  auth: ${fn_auth}
+                  headers:
+                    Content-Type: "application/json"
+                    X-Correlation-Id: ${correlation_id}
+                  body:
+                    run_id: ${run_id}
+                    doc_id: ${doc_id}
+                    source_pdf_gcs_uri: ${gcs_uri}
+                    chunks_gcs_uri: ${chunker_resp.body.chunks_gcs_uri}
+                    target:
+                      project_id: ${cfg.vector_store.project_id}
+                      dataset: ${cfg.vector_store.dataset}
+                      table: ${cfg.vector_store.table}
+                      location: ${cfg.vector_store.location}
+                result: embedder_resp
+        except:
+          as: e
+          steps:
+            - embedder_error:
+                assign:
+                  - failed_step: "embedder"
+                  - error: ${e}
+                next: handle_error
+
+    - done:
+        return:
+          status: "OK"
+          run_id: ${run_id}
+          doc_id: ${doc_id}
+          chunks_gcs_uri: ${chunker_resp.body.chunks_gcs_uri}
+          inserted_chunks: ${default(embedder_resp.body.inserted_chunks, null)}
+          correlation_id: ${correlation_id}
+
+    # ===== Seção única de erro =====
+    - handle_error:
+        call: http.post
+        args:
+          url: ${cfg.errors_bq.insert_all_url}
+          auth: { oauth2: {} }
+          headers:
+            Content-Type: "application/json"
+          body:
+            skipInvalidRows: true
+            ignoreUnknownValues: true
+            rows:
+              - insertId: ${correlation_id}
+                json:
+                  run_id: ${run_id}
+                  doc_id: ${doc_id}
+                  gcs_uri: ${gcs_uri}
+                  step: ${failed_step}
+                  error_code: ${error.code}
+                  error_message: ${error.message}
+                  correlation_id: ${correlation_id}
+                  created_at: ${time.format(sys.now(), "%Y-%m-%dT%H:%M:%SZ")}
+        result: bq_err_resp
+        next: finish_failed
+
+    - finish_failed:
+        return:
+          status: "FAILED"
+          step: ${failed_step}
+          run_id: ${run_id}
+          doc_id: ${doc_id}
+          correlation_id: ${correlation_id}
